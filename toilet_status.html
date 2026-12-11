@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>トイレ空き状況</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 0;
+        padding: 24px;
+        background: #f5f5f5;
+        color: #222;
+      }
+      h1 {
+        font-size: 1.4rem;
+        margin: 0 0 16px;
+      }
+      .test {
+        font-size: 12px;
+        color: #9e9e9e;
+      }
+      .floor {
+        background: #fff;
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 16px;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+      }
+      .floor h2 {
+        font-size: 1.1rem;
+        margin: 0 0 12px;
+      }
+      .stalls {
+        display: flex;
+        gap: 12px;
+      }
+      .stall {
+        flex: 1;
+        border-radius: 10px;
+        padding: 20px 8px;
+        text-align: center;
+        color: #fff;
+        font-weight: bold;
+        transition: background 0.3s;
+      }
+      .stall .state {
+        font-size: 1.6rem;
+        margin-top: 6px;
+      }
+      .vacant {
+        background: #2e9d4f;
+      }
+      .occupied {
+        background: #d23c3c;
+      }
+      .unknown {
+        background: #9e9e9e;
+      }
+      #status {
+        font-size: 0.85rem;
+        color: #555;
+      }
+      #status.error {
+        color: #d23c3c;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>男子トイレ空き状況</h1>
+    <div id="testMessage">
+      デモでは3階の個室1を使用
+    </div>
+    <div id="board"></div>
+    <p id="status">読み込み中…</p>
+
+    <script>
+      const CONFIG = {
+        sheetId: "1KBKS4I7E9CMxn6LtluqXZjcXCIIMSYKdX3QG_e9SLjk",
+        // タブ名で指定すると、名前を間違えても gviz が黙って先頭のタブを返すので、URL の gid=○ で指定する
+        sheetGid: "0",
+        pollMs: 5000,
+        timeoutMs: 8000,
+        stateColumn: 0, // MESHが送った文字が入る列（A列＝0）
+        defaultStallKey: "3f1", // 「使用中」だけのように個室名がない行をどの個室とみなすか
+      };
+
+      // key は IFTTT のイベント名の先頭部分（例: 3f1_occupied / 3f1_vacant）
+      const FLOORS = [
+        {
+          label: "3階",
+          stalls: [
+            {
+              label: "個室1",
+              key: "3f1",
+              connected: true
+            },
+            {
+              label: "個室2",
+              key: "3f2",
+              connected: false
+            },
+          ],
+        },
+        {
+          label: "5階",
+          stalls: [
+            {
+              label: "個室1",
+              key: "5f1",
+              connected: false
+            },
+            {
+              label: "個室2",
+              key: "5f2",
+              connected: false
+            },
+          ],
+        },
+      ];
+ 
+      const PREFIXED_PATTERN = /^([a-z0-9]+)_(.+)$/i;
+      const STATE_WORDS = {
+        使用中: "occupied",
+        空き: "vacant",
+        occupied: "occupied",
+        vacant: "vacant",
+      };
+      const STATE_TEXT = { vacant: "空き", occupied: "使用中" };
+      const SHARING_ERROR_MESSAGE =
+        "スプレッドシートの共有設定を「リンクを知っている全員が閲覧可」にしてください";
+      const stallElements = {};
+
+      function buildBoard() {
+        const board = document.getElementById("board");
+        for (const floor of FLOORS) {
+          const section = document.createElement("section");
+          section.className = "floor";
+          const title = document.createElement("h2");
+          title.textContent = floor.label;
+          const row = document.createElement("div");
+          row.className = "stalls";
+
+          for (const stall of floor.stalls) {
+            const box = document.createElement("div");
+            const name = document.createElement("div");
+            const state = document.createElement("div");
+            name.textContent = stall.label;
+            state.className = "state";
+            box.append(name, state);
+            row.append(box);
+            stallElements[stall.key] = {
+              box,
+              state,
+              connected: stall.connected,
+            };
+          }
+          section.append(title, row);
+          board.append(section);
+        }
+      }
+
+      // gviz の CSV は値が "..." で囲まれ、値の中に , や改行が入りうるので簡易パーサで処理する
+      function parseCsv(text) {
+        const rows = [];
+        let row = [],
+          field = "",
+          inQuotes = false;
+        for (let i = 0; i < text.length; i++) {
+          const c = text[i];
+          if (inQuotes) {
+            if (c === '"') {
+              if (text[i + 1] === '"') {
+                field += '"';
+                i++;
+              } else {
+                inQuotes = false;
+              }
+            } else {
+              field += c;
+            }
+          } else if (c === '"') {
+            inQuotes = true;
+          } else if (c === ",") {
+            row.push(field);
+            field = "";
+          } else if (c === "\n" || c === "\r") {
+            if (c === "\r" && text[i + 1] === "\n") i++;
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+          } else {
+            field += c;
+          }
+        }
+        if (field !== "" || row.length > 0) {
+          row.push(field);
+          rows.push(row);
+        }
+        return rows;
+      }
+
+      async function fetchRows() {
+        const url =
+          `https://docs.google.com/spreadsheets/d/${encodeURIComponent(CONFIG.sheetId)}` +
+          `/gviz/tq?tqx=out:csv&headers=0&gid=${encodeURIComponent(CONFIG.sheetGid)}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), CONFIG.timeoutMs);
+        try {
+          const res = await fetch(url, {
+            signal: controller.signal,
+            cache: "no-store",
+          });
+          // 共有設定が「リンクを知っている全員」になっていないと、401 などでCSVの代わりにログイン画面のHTMLが返る
+          if (res.status === 401 || res.status === 403)
+            throw new Error(SHARING_ERROR_MESSAGE);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          if (text.trimStart().startsWith("<"))
+            throw new Error(SHARING_ERROR_MESSAGE);
+          return parseCsv(text);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      // 行は追記順に並ぶので、後の行で上書きすれば各個室の最新状態になる
+      function latestStates(rows) {
+        const states = {};
+        for (const r of rows) {
+          const cell = (r[CONFIG.stateColumn] ?? "").trim();
+          if (!cell) continue;
+          const match = PREFIXED_PATTERN.exec(cell);
+          const key = match ? match[1].toLowerCase() : CONFIG.defaultStallKey;
+          const state = STATE_WORDS[(match ? match[2] : cell).toLowerCase()];
+          if (!state) continue; // 想定外の文字は無視し、直前の状態を保つ
+          states[key] = state;
+        }
+        return states;
+      }
+
+      function render(states) {
+        for (const [key, el] of Object.entries(stallElements)) {
+          const state = el.connected ? states[key] : undefined;
+          el.box.className = "stall " + (state ?? "unknown");
+          el.state.textContent = !el.connected
+            ? "未設置"
+            : (STATE_TEXT[state] ?? "不明");
+        }
+      }
+
+      function setStatus(message, isError = false) {
+        const status = document.getElementById("status");
+        status.textContent = message;
+        status.className = isError ? "error" : "";
+      }
+
+      async function tick() {
+        try {
+          render(latestStates(await fetchRows()));
+          setStatus(`最終更新 ${new Date().toLocaleTimeString("ja-JP")}`);
+        } catch (e) {
+          const reason = e.name === "AbortError" ? "タイムアウト" : e.message;
+          setStatus(`取得失敗: ${reason}（前回の表示のままです）`, true);
+        } finally {
+          // setInterval ではなく完了後に次を予約し、通信が遅いときにリクエストが重ならないようにする
+          setTimeout(tick, CONFIG.pollMs);
+        }
+      }
+
+      buildBoard();
+      render({});
+      if (location.protocol === "file:") {
+        // file:// からの読み込みは Google が CORS で許可しないので、取得を始めても失敗し続ける
+        setStatus(
+          "ファイルを直接開くと読み込めません。python3 -m http.server で起動し、http://localhost:8000/toilet_status.html から開いてください",
+          true,
+        );
+      } else if (!/^[A-Za-z0-9_-]{20,}$/.test(CONFIG.sheetId)) {
+        setStatus(
+          "CONFIG.sheetId にスプレッドシートIDを設定してください",
+          true,
+        );
+      } else {
+        tick();
+      }
+    </script>
+  </body>
+</html>

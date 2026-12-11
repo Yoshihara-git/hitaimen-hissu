@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>職員室 緊急通報モニター</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        margin: 0;
+        padding: 24px;
+        background: #f5f5f5;
+        color: #222;
+      }
+      h1 {
+        font-size: 1.4rem;
+        margin: 0 0 16px;
+      }
+      button {
+        font-size: 1rem;
+        padding: 10px 18px;
+        border-radius: 8px;
+        border: none;
+        cursor: pointer;
+      }
+      #enableButton {
+        background: #1a73e8;
+        color: #fff;
+        margin-bottom: 16px;
+      }
+      #banner {
+        display: none;
+        background: #d23c3c;
+        color: #fff;
+        border-radius: 12px;
+        padding: 20px;
+        margin-bottom: 16px;
+      }
+      #banner h2 {
+        font-size: 1.8rem;
+        margin: 0 0 8px;
+      }
+      #banner ul {
+        font-size: 1.4rem;
+        margin: 0 0 12px;
+        padding-left: 1.4em;
+      }
+      #muteButton {
+        background: #fff;
+        color: #d23c3c;
+        font-weight: bold;
+      }
+      .stalls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      .stall {
+        flex: 1;
+        min-width: 140px;
+        border-radius: 10px;
+        padding: 16px 8px;
+        text-align: center;
+        color: #fff;
+        font-weight: bold;
+        background: #2e9d4f;
+      }
+      .stall.emergency {
+        background: #d23c3c;
+      }
+      .stall .state {
+        font-size: 1.3rem;
+        margin-top: 6px;
+      }
+      /* 職員が画面から目を離していても気づけるよう、通報中は画面全体を点滅させる */
+      body.alarm {
+        animation: flash 1s steps(1) infinite;
+      }
+      @keyframes flash {
+        50% {
+          background: #ffcdd2;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        body.alarm {
+          animation: none;
+          background: #ffcdd2;
+        }
+      }
+      #status {
+        font-size: 0.85rem;
+        color: #555;
+      }
+      #status.error {
+        color: #d23c3c;
+        font-weight: bold;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>職員室 緊急通報モニター</h1>
+    <button id="enableButton" type="button">音と通知を有効にする</button>
+
+    <section id="banner" role="alert">
+      <h2>🚨 緊急通報があります</h2>
+      <ul id="bannerList"></ul>
+      <button id="muteButton" type="button">対応中（音を止める）</button>
+    </section>
+
+    <div id="stalls" class="stalls"></div>
+    <p id="status">読み込み中…</p>
+
+    <script>
+      const CONFIG = {
+        sheetId: "1c5fjEPKfKGCstvI90cSAJY5r3eaJvUTLbJVQxmEeRWE",
+        // タブ名で指定すると、名前を間違えても gviz が黙って先頭のタブを返すので、URL の gid=○ で指定する
+        sheetGid: "0",
+        // 緊急なので空き状況ページ（5秒）より短くする
+        pollMs: 3000,
+        timeoutMs: 8000,
+        stateColumn: 0, // MESHが送った文字が入る列（A列＝0）
+        defaultStallKey: "3f1", // 「緊急」だけのように個室名がない行をどの個室とみなすか
+        alarmIntervalMs: 1500,
+      };
+
+      // key はシートに書かれる文字の先頭部分（例: 3f1_緊急 / 3f1_緊急解除）
+      const STALLS = [
+        { key: "3f1", label: "3階 個室1" },
+        { key: "3f2", label: "3階 個室2" },
+        { key: "5f1", label: "5階 個室1" },
+        { key: "5f2", label: "5階 個室2" },
+      ];
+
+      const PREFIXED_PATTERN = /^([a-z0-9]+)_(.+)$/i;
+      // true が通報、false が解除
+      const EMERGENCY_WORDS = {
+        緊急: true,
+        緊急通報: true,
+        緊急解除: false,
+        解除: false,
+        通報取り消し: false,
+        emergency: true,
+        clear: false,
+      };
+      const SHARING_ERROR_MESSAGE =
+        "スプレッドシートの共有設定を「リンクを知っている全員が閲覧可」にしてください";
+
+      const stallElements = {};
+      let audioContext = null;
+      let isMuted = false;
+      let previousActiveKeys = new Set();
+
+      function buildStalls() {
+        const container = document.getElementById("stalls");
+        for (const stall of STALLS) {
+          const box = document.createElement("div");
+          const name = document.createElement("div");
+          const state = document.createElement("div");
+          box.className = "stall";
+          name.textContent = stall.label;
+          state.className = "state";
+          box.append(name, state);
+          container.append(box);
+          stallElements[stall.key] = { box, state };
+        }
+      }
+
+      // gviz の CSV は値が "..." で囲まれ、値の中に , や改行が入りうるので簡易パーサで処理する
+      function parseCsv(text) {
+        const rows = [];
+        let row = [],
+          field = "",
+          inQuotes = false;
+        for (let i = 0; i < text.length; i++) {
+          const c = text[i];
+          if (inQuotes) {
+            if (c === '"') {
+              if (text[i + 1] === '"') {
+                field += '"';
+                i++;
+              } else {
+                inQuotes = false;
+              }
+            } else {
+              field += c;
+            }
+          } else if (c === '"') {
+            inQuotes = true;
+          } else if (c === ",") {
+            row.push(field);
+            field = "";
+          } else if (c === "\n" || c === "\r") {
+            if (c === "\r" && text[i + 1] === "\n") i++;
+            row.push(field);
+            rows.push(row);
+            row = [];
+            field = "";
+          } else {
+            field += c;
+          }
+        }
+        if (field !== "" || row.length > 0) {
+          row.push(field);
+          rows.push(row);
+        }
+        return rows;
+      }
+
+      async function fetchRows() {
+        const url =
+          `https://docs.google.com/spreadsheets/d/${encodeURIComponent(CONFIG.sheetId)}` +
+          `/gviz/tq?tqx=out:csv&headers=0&gid=${encodeURIComponent(CONFIG.sheetGid)}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), CONFIG.timeoutMs);
+        try {
+          const res = await fetch(url, {
+            signal: controller.signal,
+            cache: "no-store",
+          });
+          // 共有設定が「リンクを知っている全員」になっていないと、401 などでCSVの代わりにログイン画面のHTMLが返る
+          if (res.status === 401 || res.status === 403)
+            throw new Error(SHARING_ERROR_MESSAGE);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          if (text.trimStart().startsWith("<"))
+            throw new Error(SHARING_ERROR_MESSAGE);
+          return parseCsv(text);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      // 行は追記順に並ぶので、後の行で上書きすれば各個室が今も通報中かどうかが分かる
+      function latestEmergencies(rows) {
+        const emergencies = {};
+        for (const r of rows) {
+          const cell = (r[CONFIG.stateColumn] ?? "").trim();
+          if (!cell) continue;
+          const match = PREFIXED_PATTERN.exec(cell);
+          const key = match ? match[1].toLowerCase() : CONFIG.defaultStallKey;
+          const isEmergency =
+            EMERGENCY_WORDS[(match ? match[2] : cell).toLowerCase()];
+          if (isEmergency === undefined) continue; // 想定外の文字は無視する
+          emergencies[key] = isEmergency;
+        }
+        return emergencies;
+      }
+
+      function activeKeysOf(emergencies) {
+        return new Set(
+          Object.keys(emergencies).filter((key) => emergencies[key]),
+        );
+      }
+
+      function labelOf(key) {
+        // STALLS に登録し忘れた個室からの通報も見落とさないよう、キーのまま表示する
+        return STALLS.find((stall) => stall.key === key)?.label ?? key;
+      }
+
+      function render(activeKeys) {
+        for (const [key, el] of Object.entries(stallElements)) {
+          const isActive = activeKeys.has(key);
+          el.box.className = "stall" + (isActive ? " emergency" : "");
+          el.state.textContent = isActive ? "通報中" : "異常なし";
+        }
+
+        const banner = document.getElementById("banner");
+        const bannerList = document.getElementById("bannerList");
+        bannerList.replaceChildren(
+          ...[...activeKeys].map((key) => {
+            const item = document.createElement("li");
+            item.textContent = labelOf(key);
+            return item;
+          }),
+        );
+        banner.style.display = activeKeys.size > 0 ? "block" : "none";
+        document.body.classList.toggle("alarm", activeKeys.size > 0);
+      }
+
+      function handleNewEmergencies(activeKeys) {
+        const newKeys = [...activeKeys].filter(
+          (key) => !previousActiveKeys.has(key),
+        );
+        if (newKeys.length === 0) return;
+        // 1件目の対応中に別の個室から通報が来たら、聞き逃さないようにもう一度鳴らす
+        isMuted = false;
+        for (const key of newKeys) showBrowserNotification(labelOf(key));
+      }
+
+      function showBrowserNotification(label) {
+        if (!("Notification" in window)) return;
+        if (Notification.permission !== "granted") return;
+        new Notification("🚨 緊急通報", {
+          body: `${label} で緊急通報がありました`,
+          requireInteraction: true,
+        });
+      }
+
+      function playBeep() {
+        if (!audioContext) return;
+        const oscillator = audioContext.createOscillator();
+        const gain = audioContext.createGain();
+        oscillator.type = "square";
+        oscillator.frequency.value = 880;
+        gain.gain.value = 0.2;
+        oscillator.connect(gain).connect(audioContext.destination);
+        oscillator.start();
+        oscillator.stop(audioContext.currentTime + 0.4);
+      }
+
+      function soundAlarmIfNeeded() {
+        if (previousActiveKeys.size === 0 || isMuted) return;
+        playBeep();
+      }
+
+      // ブラウザは一度も操作されていないページで音を鳴らせないので、運用開始時にボタンを押してもらう
+      async function enableSoundAndNotification() {
+        audioContext = new AudioContext();
+        await audioContext.resume();
+        if ("Notification" in window) await Notification.requestPermission();
+        document.getElementById("enableButton").style.display = "none";
+      }
+
+      function setStatus(message, isError = false) {
+        const status = document.getElementById("status");
+        status.textContent = message;
+        status.className = isError ? "error" : "";
+      }
+
+      async function tick() {
+        try {
+          const activeKeys = activeKeysOf(latestEmergencies(await fetchRows()));
+          handleNewEmergencies(activeKeys);
+          previousActiveKeys = activeKeys;
+          render(activeKeys);
+          setStatus(`最終更新 ${new Date().toLocaleTimeString("ja-JP")}`);
+        } catch (e) {
+          // 読み込めないまま「異常なし」に見えると通報を見落とすので、目立つように出す
+          const reason = e.name === "AbortError" ? "タイムアウト" : e.message;
+          setStatus(
+            `⚠ 取得失敗: ${reason}（通報を受け取れていない可能性があります）`,
+            true,
+          );
+        } finally {
+          // setInterval ではなく完了後に次を予約し、通信が遅いときにリクエストが重ならないようにする
+          setTimeout(tick, CONFIG.pollMs);
+        }
+      }
+
+      document
+        .getElementById("enableButton")
+        .addEventListener("click", enableSoundAndNotification);
+      document.getElementById("muteButton").addEventListener("click", () => {
+        isMuted = true;
+      });
+
+      buildStalls();
+      render(new Set());
+      setInterval(soundAlarmIfNeeded, CONFIG.alarmIntervalMs);
+
+      if (location.protocol === "file:") {
+        // file:// からの読み込みは Google が CORS で許可しないので、取得を始めても失敗し続ける
+        setStatus(
+          "ファイルを直接開くと読み込めません。python3 -m http.server で起動し、http://localhost:8000/staff_monitor.html から開いてください",
+          true,
+        );
+      } else if (!/^[A-Za-z0-9_-]{20,}$/.test(CONFIG.sheetId)) {
+        setStatus(
+          "CONFIG.sheetId に緊急通報用スプレッドシートのIDを設定してください",
+          true,
+        );
+      } else {
+        tick();
+      }
+    </script>
+  </body>
+</html>
