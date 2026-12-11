@@ -112,7 +112,9 @@
 
     <script>
       const CONFIG = {
-        sheetId: "1c5fjEPKfKGCstvI90cSAJY5r3eaJvUTLbJVQxmEeRWE",
+        // IFTTT では明るさとボタンのイベントを分けられないので、空き状況と同じシートを読み、
+        // 「使用中」「空き」の行は EMERGENCY_WORDS にないので読み飛ばす
+        sheetId: "1KBKS4I7E9CMxn6LtluqXZjcXCIIMSYKdX3QG_e9SLjk",
         // タブ名で指定すると、名前を間違えても gviz が黙って先頭のタブを返すので、URL の gid=○ で指定する
         sheetGid: "0",
         // 緊急なので空き状況ページ（5秒）より短くする
@@ -366,7 +368,7 @@
         );
       } else if (!/^[A-Za-z0-9_-]{20,}$/.test(CONFIG.sheetId)) {
         setStatus(
-          "CONFIG.sheetId に緊急通報用スプレッドシートのIDを設定してください",
+          "CONFIG.sheetId にスプレッドシートのIDを設定してください",
           true,
         );
       } else {
